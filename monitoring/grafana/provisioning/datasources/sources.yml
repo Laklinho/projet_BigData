@@ -1,0 +1,16 @@
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+  - name: Service
+    uid: service
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: postgres:5432
+    user: bi
+    isDefault: true
+    jsonData: {database: service, sslmode: disable, postgresVersion: 1600}
+    secureJsonData: {password: $BI_PASSWORD}

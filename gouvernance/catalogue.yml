@@ -1,0 +1,121 @@
+# Catalogue de métadonnées : décrit chaque table du lakehouse.
+# Le job jobs/catalogue.py le confronte aux schémas réels et signale les écarts.
+# sensibilite : publique | interne | pseudonymisee
+colonnes_communes:
+  lsn: Position dans le journal PostgreSQL, sert à garder la version la plus récente
+  offset: Position du message dans Kafka
+  ingere_le: Horodatage d'ingestion dans Bronze
+  troncon_id: Identifiant du tronçon (T001 à T060)
+  nom: Nom de l'axe et sens de circulation
+  arrondissement: Arrondissement de Casablanca
+  type_route: autoroute, route, boulevard ou avenue
+  horodatage: Instant de la mesure (UTC)
+  latitude: Latitude approchée (WGS84)
+  longitude: Longitude approchée (WGS84)
+  vitesse_kmh: Vitesse moyenne mesurée (km/h)
+  debit_vh_h: Débit (véhicules par heure)
+  occupation_pct: Taux d'occupation de la chaussée (%)
+  jour_local: Date en heure de Casablanca
+  heure: Heure locale (0 à 23)
+  nb_mesures: Nombre de mesures agrégées
+  vitesse_moyenne_kmh: Vitesse moyenne (km/h)
+  retard_moyen_min_par_km: Minutes perdues par km par rapport à la vitesse libre
+  pct_congestion: Part des mesures en congestion (%)
+  gravite: Gravité de 1 (légère) à 3 (forte)
+  incident_id: Identifiant de l'incident
+  type_incident: accident, panne, travaux ou manifestation
+  debut: Début de l'incident (UTC)
+  fin: Fin de l'incident, vide si en cours
+  modele: Identifiant du modèle utilisé
+tables:
+  bronze.evenements:
+    description: Messages Debezium bruts, tels que reçus de Kafka
+    proprietaire: Équipe ingestion
+    sensibilite: pseudonymisee
+    source: Kafka casa.trafic.*
+    conservation: illimitée, sauf incidents 90 jours
+    colonnes: {source: Topic Kafka d'origine, partition: Partition Kafka, kafka_le: Horodatage Kafka, cle: Clé du message, valeur: Enveloppe Debezium en JSON}
+  silver.troncons:
+    description: Référentiel des tronçons surveillés
+    proprietaire: Équipe lakehouse
+    sensibilite: publique
+    source: bronze.evenements
+    conservation: illimitée
+    colonnes: {voies: Nombre de voies, vitesse_libre_kmh: Vitesse sans trafic (km/h), capacite_vh_h: Capacité (véhicules par heure)}
+  silver.mesures:
+    description: Mesures valides, typées et dédupliquées (tronçon, horodatage)
+    proprietaire: Équipe lakehouse
+    sensibilite: publique
+    source: bronze.evenements
+    conservation: illimitée
+    colonnes: {mesure_id: Identifiant source, jour: Date UTC de partition}
+  silver.meteo:
+    description: Relevés météo de la ville
+    proprietaire: Équipe lakehouse
+    sensibilite: publique
+    source: bronze.evenements
+    conservation: illimitée
+    colonnes: {meteo_id: Identifiant source, pluie_mm_h: Pluie (mm par heure), temperature_c: Température (°C)}
+  silver.incidents:
+    description: État courant des incidents déclarés
+    proprietaire: Équipe lakehouse
+    sensibilite: pseudonymisee
+    source: bronze.evenements
+    conservation: empreinte du téléphone effacée après 90 jours
+    colonnes: {declarant_telephone: Empreinte SHA-256 salée du téléphone (pseudonyme)}
+  silver.quarantaine:
+    description: Mesures rejetées à l'entrée de Silver, avec leurs motifs
+    proprietaire: Équipe lakehouse
+    sensibilite: interne
+    source: bronze.evenements
+    conservation: 90 jours
+    colonnes: {mesure_id: Identifiant source, motifs: Règles violées}
+  silver.qualite:
+    description: Résultats Great Expectations de chaque micro-lot
+    proprietaire: Équipe lakehouse
+    sensibilite: interne
+    source: bronze.evenements
+    conservation: illimitée
+    colonnes: {version: Version de la logique, lot: Numéro du micro-lot, controle: Règle Great Expectations, colonne: Colonne contrôlée, succes: Vrai si la règle passe, nb_lignes: Lignes contrôlées, nb_defauts: Lignes en défaut, controle_le: Date du contrôle}
+  gold.faits_horaires:
+    description: Table de faits par tronçon et par heure (sommes additives)
+    proprietaire: Équipe analytics
+    sensibilite: publique
+    source: silver.mesures, silver.troncons
+    conservation: illimitée
+    colonnes: {somme_vitesse: Somme des vitesses, somme_debit: Somme des débits, somme_taux: Somme des taux vitesse / vitesse libre, nb_congestion: Mesures en congestion, nb_dense: Mesures en trafic dense, somme_retard_min_km: Somme des retards (min par km)}
+  gold.cube_trafic:
+    description: Cube jour x heure x arrondissement x type de route (GROUP BY CUBE)
+    proprietaire: Équipe analytics
+    sensibilite: publique
+    source: gold.faits_horaires
+    conservation: illimitée
+    colonnes: {id_regroupement: "GROUPING_ID : bits jour=8, heure=4, arrondissement=2, type=1", debit_moyen_vh_h: Débit moyen, taux_vitesse_moyen: Vitesse / vitesse libre}
+  gold.classement_troncons:
+    description: Tronçons classés par part de temps en congestion
+    proprietaire: Équipe analytics
+    sensibilite: publique
+    source: gold.faits_horaires
+    conservation: illimitée
+    colonnes: {pct_congestion_pointe: Congestion aux heures de pointe (%), rang: Rang du tronçon}
+  gold.incidents:
+    description: Incidents sans aucune donnée sur le déclarant
+    proprietaire: Équipe analytics
+    sensibilite: publique
+    source: silver.incidents, silver.troncons
+    conservation: illimitée
+    colonnes: {duree_min: Durée (minutes)}
+  gold.trafic_temps_reel:
+    description: Dernier état de chaque tronçon et prédiction à 30 minutes
+    proprietaire: Équipe analytics
+    sensibilite: publique
+    source: silver.*, modèle champion
+    conservation: 90 jours (48 h dans PostgreSQL)
+    colonnes: {taux_vitesse: Vitesse / vitesse libre, niveau: "fluide, dense ou congestionné", gravite_incident: Gravité maximale des incidents en cours, probabilite_congestion_30min: Probabilité de congestion dans 30 minutes, congestion_prevue_30min: Décision après application du seuil}
+  gold.suivi_predictions:
+    description: Prédictions comparées à ce qui s'est produit 30 minutes plus tard
+    proprietaire: Équipe analytics
+    sensibilite: publique
+    source: gold.trafic_temps_reel, silver.mesures
+    conservation: illimitée
+    colonnes: {nb_predictions: Prédictions vérifiées, exactitude: Part de décisions justes, precision: Alertes justes parmi les alertes, rappel: Congestions annoncées parmi les réelles}

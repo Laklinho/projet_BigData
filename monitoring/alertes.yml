@@ -1,0 +1,15 @@
+groups:
+  - name: trafic
+    rules:
+      - alert: FluxArrete
+        expr: up{job="flux"} == 0
+        for: 2m
+        annotations: {summary: "Le flux Spark ne répond plus"}
+      - alert: DonneesEnRetard
+        expr: time() - trafic_derniere_mesure_timestamp > 300
+        for: 2m
+        annotations: {summary: "Aucune mesure récente depuis plus de 5 minutes"}
+      - alert: QualiteEnEchec
+        expr: trafic_qualite_succes == 0
+        for: 2m
+        annotations: {summary: "Un lot ne respecte pas la suite Great Expectations"}
