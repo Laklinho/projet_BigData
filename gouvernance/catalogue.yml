@@ -55,7 +55,7 @@ tables:
     sensibilite: publique
     source: bronze.evenements
     conservation: illimitée
-    colonnes: {meteo_id: Identifiant source, pluie_mm_h: Pluie (mm par heure), temperature_c: Température (°C)}
+    colonnes: {meteo_id: Identifiant source, pluie_mm_h: Pluie (mm par heure), temperature_c: Température (°C), origine: open-meteo (réelle) ou simulée}
   silver.incidents:
     description: État courant des incidents déclarés
     proprietaire: Équipe lakehouse
@@ -64,19 +64,19 @@ tables:
     conservation: empreinte du téléphone effacée après 90 jours
     colonnes: {declarant_telephone: Empreinte SHA-256 salée du téléphone (pseudonyme)}
   silver.quarantaine:
-    description: Mesures rejetées à l'entrée de Silver, avec leurs motifs
+    description: Lignes rejetées à l'entrée de Silver, avec leurs motifs
     proprietaire: Équipe lakehouse
     sensibilite: interne
     source: bronze.evenements
     conservation: 90 jours
-    colonnes: {mesure_id: Identifiant source, motifs: Règles violées}
+    colonnes: {table_silver: Table visée, motifs: Règles violées, ligne: Ligne rejetée en JSON (sans donnée du déclarant)}
   silver.qualite:
     description: Résultats Great Expectations de chaque micro-lot
     proprietaire: Équipe lakehouse
     sensibilite: interne
     source: bronze.evenements
     conservation: illimitée
-    colonnes: {version: Version de la logique, lot: Numéro du micro-lot, controle: Règle Great Expectations, colonne: Colonne contrôlée, succes: Vrai si la règle passe, nb_lignes: Lignes contrôlées, nb_defauts: Lignes en défaut, controle_le: Date du contrôle}
+    colonnes: {version: Version de la logique, lot: Numéro du micro-lot, table_silver: Table contrôlée, controle: Règle Great Expectations, colonne: Colonne contrôlée, succes: Vrai si la règle passe, nb_lignes: Lignes contrôlées, nb_defauts: Lignes en défaut, controle_le: Date du contrôle}
   gold.faits_horaires:
     description: Table de faits par tronçon et par heure (sommes additives)
     proprietaire: Équipe analytics
@@ -111,7 +111,7 @@ tables:
     sensibilite: publique
     source: silver.*, modèle champion
     conservation: 90 jours (48 h dans PostgreSQL)
-    colonnes: {taux_vitesse: Vitesse / vitesse libre, niveau: "fluide, dense ou congestionné", gravite_incident: Gravité maximale des incidents en cours, probabilite_congestion_30min: Probabilité de congestion dans 30 minutes, congestion_prevue_30min: Décision après application du seuil}
+    colonnes: {taux_vitesse: Vitesse / vitesse libre (moyenne 5 min), niveau: "fluide, dense ou congestionné", gravite_incident: Gravité maximale des incidents en cours, probabilite_congestion_30min: Probabilité de congestion dans 30 minutes, congestion_prevue_30min: Décision après application du seuil, bascule_prevue: Vrai si le tronçon roule encore mais va saturer, vehicules_exposes: Véhicules attendus en 30 min pondérés par le risque, action_conseillee: Mesure proposée au gestionnaire}
   gold.suivi_predictions:
     description: Prédictions comparées à ce qui s'est produit 30 minutes plus tard
     proprietaire: Équipe analytics
@@ -119,3 +119,10 @@ tables:
     source: gold.trafic_temps_reel, silver.mesures
     conservation: illimitée
     colonnes: {nb_predictions: Prédictions vérifiées, exactitude: Part de décisions justes, precision: Alertes justes parmi les alertes, rappel: Congestions annoncées parmi les réelles}
+  gold.profils_troncons:
+    description: Familles de tronçons au comportement semblable (KMeans)
+    proprietaire: Équipe analytics
+    sensibilite: publique
+    source: gold.faits_horaires
+    conservation: illimitée
+    colonnes: {famille: Numéro du groupe KMeans, profil: Nom lisible de la famille, taux_matin: Taux de vitesse 7 h - 9 h en semaine, taux_midi: Taux de vitesse 12 h - 13 h en semaine, taux_soir: Taux de vitesse 17 h - 19 h en semaine, taux_weekend: Taux de vitesse 17 h - 20 h le week-end}

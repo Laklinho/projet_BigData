@@ -18,6 +18,9 @@ LOGIQUES = {
     "v2": {"autoroute": (0.60, 0.80), "route": (0.55, 0.75),
            "boulevard": (0.45, 0.70), "avenue": (0.45, 0.70)},
 }
+# Règles de qualité ajoutées par une version, à l'entrée de Silver. Une mesure rejetée
+# en v2 était acceptée en v1 : il faut donc relire le journal, pas seulement recalculer Gold.
+REGLES_EN_PLUS = {"v1": {}, "v2": {"capteur_bloque": "vitesse_kmh = 0 AND debit_vh_h > 0"}}
 
 
 def _ecrit(chemin, contenu):

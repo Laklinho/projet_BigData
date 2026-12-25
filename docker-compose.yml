@@ -94,6 +94,7 @@ services:
       SIMULATEUR_PASSWORD: ${SIMULATEUR_PASSWORD}
       JOURS_HISTORIQUE: ${JOURS_HISTORIQUE:-14}
       PAS_LIVE_SECONDES: ${PAS_LIVE_SECONDES:-60}
+      METEO_REELLE: ${METEO_REELLE:-oui}
       PYTHONUNBUFFERED: "1"
     depends_on:
       postgres: {condition: service_healthy}

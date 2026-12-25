@@ -12,7 +12,7 @@ from pyspark.ml import PipelineModel
 from pyspark.sql import Window
 from pyspark.sql import functions as F
 
-from commun import config, features, qualite, service
+from commun import config, decision, features, qualite, service
 from commun.session import session
 
 PREFIXE = "casa.trafic."
@@ -21,16 +21,17 @@ SCHEMAS = {
                 "vitesse_libre_kmh double, capacite_vh_h int, latitude double, longitude double",
     "mesures": "mesure_id bigint, troncon_id string, horodatage string, debit_vh_h double, "
                "vitesse_kmh double, occupation_pct double",
-    "meteo": "meteo_id bigint, horodatage string, pluie_mm_h double, temperature_c double",
+    "meteo": "meteo_id bigint, horodatage string, pluie_mm_h double, temperature_c double, origine string",
     "incidents": "incident_id bigint, troncon_id string, type_incident string, gravite int, "
                  "debut string, fin string, declarant_telephone string",
 }
-CLES = {"troncons": ["troncon_id"], "meteo": ["horodatage"], "incidents": ["incident_id"]}
+CLES = {"troncons": ["troncon_id"], "meteo": ["horodatage"], "incidents": ["incident_id"],
+        "mesures": ["troncon_id", "horodatage"]}
 DATES = ("horodatage", "debut", "fin")
 
 M_LIGNES = Counter("trafic_lignes_total", "Lignes traitées", ["etape"])
-M_REJETS = Counter("trafic_quarantaine_total", "Mesures en quarantaine", ["motif"])
-M_QUALITE = Gauge("trafic_qualite_succes", "1 si le dernier lot respecte la suite Great Expectations")
+M_REJETS = Counter("trafic_quarantaine_total", "Lignes en quarantaine", ["motif"])
+M_QUALITE = Gauge("trafic_qualite_succes", "1 si le dernier lot respecte sa suite Great Expectations", ["table"])
 M_DUREE = Gauge("trafic_lot_duree_secondes", "Durée du dernier micro-lot", ["requete"])
 M_FRAICHEUR = Gauge("trafic_derniere_mesure_timestamp", "Horodatage de la dernière mesure en Gold")
 M_RETARD = Gauge("trafic_kafka_retard_messages", "Messages Kafka pas encore lus")
@@ -96,51 +97,56 @@ def dernier_etat(df, cles):
 
 
 def fabrique_silver(version):
-    controle = qualite.ControleMesures()
+    controles = qualite.Controles()
+
+    def ajoute(df, nom_table, nom, lot_id):
+        """Ajout idempotent : si Spark rejoue le lot, Delta reconnaît (txnAppId, txnVersion) et l'ignore."""
+        (df.coalesce(1).write.format("delta").mode("append")
+           .option("txnAppId", f"{nom_table}-{nom}-{version}").option("txnVersion", lot_id)
+           .save(config.table("silver", nom_table, version)))
 
     def lot(df, lot_id):
-        spark = df.sparkSession
         df.persist()
         try:
             sources = {r[0] for r in df.select("source").distinct().collect()}
-            for nom, cles in CLES.items():
+            for nom in CLES:
                 if PREFIXE + nom in sources:
-                    fusionne(spark, dernier_etat(decode(df, nom), cles),
-                             config.table("silver", nom, version), cles)
-            if PREFIXE + "mesures" in sources:
-                traite_mesures(spark, decode(df, "mesures").filter("op <> 'd'").persist(), lot_id)
+                    traite(df.sparkSession, nom, decode(df, nom).persist(), lot_id)
         finally:
             df.unpersist()
 
-    def traite_mesures(spark, mes, lot_id):
-        ok, details = controle.valide(mes.drop("op", "lsn", "offset", "ingere_le"))
-        M_QUALITE.set(int(ok))
-        (spark.createDataFrame([(version, int(lot_id), *d) for d in details],
-                               "version string, lot bigint, controle string, colonne string, succes boolean, "
-                               "nb_lignes bigint, nb_defauts bigint")
-         .withColumn("controle_le", F.current_timestamp())
-         .coalesce(1).write.format("delta").mode("append")
-         .option("txnAppId", f"qualite-{version}").option("txnVersion", lot_id)
-         .save(config.table("silver", "qualite", version)))
+    def traite(spark, nom, lignes, lot_id):
+        """Même chemin pour les quatre tables : contrôler, trier, dédupliquer, fusionner."""
+        supprimees, a_controler = lignes.filter("op = 'd'"), lignes.filter("op <> 'd'")
+        bons, rejets = qualite.separe(a_controler, nom, version)
+        if not a_controler.isEmpty():
+            ok, details = controles.valide(nom, a_controler.drop("op", "lsn", "offset", "ingere_le"))
+            M_QUALITE.labels(nom).set(int(ok))
+            ajoute(spark.createDataFrame([(version, int(lot_id), nom, *d) for d in details],
+                                         "version string, lot bigint, table_silver string, controle string, "
+                                         "colonne string, succes boolean, nb_lignes bigint, nb_defauts bigint")
+                   .withColumn("controle_le", F.current_timestamp()), "qualite", nom, lot_id)
 
-        bons, rejets = qualite.separe(mes)
-        rejets = rejets.persist()
-        for r in rejets.select(F.explode("motifs").alias("m")).groupBy("m").count().collect():
-            M_REJETS.labels(r["m"]).inc(r["count"])
-        (rejets.drop("op").coalesce(1).write.format("delta").mode("append")
-         .option("txnAppId", f"quarantaine-{version}").option("txnVersion", lot_id)
-         .save(config.table("silver", "quarantaine", version)))
-        rejets.unpersist()
+            rejets = rejets.persist()
+            for r in rejets.select(F.explode("motifs").alias("m")).groupBy("m").count().collect():
+                M_REJETS.labels(r["m"]).inc(r["count"])
+            # Ligne rejetée gardée en JSON, sans l'empreinte du téléphone (minimisation)
+            champs = [c for c in rejets.columns if c not in ("op", "lsn", "offset", "ingere_le", "motifs", "declarant_telephone")]
+            ajoute(rejets.select(F.lit(nom).alias("table_silver"), "motifs", F.to_json(F.struct(*champs)).alias("ligne"),
+                                 "offset", "ingere_le"), "quarantaine", nom, lot_id)
+            rejets.unpersist()
 
-        cles = ["troncon_id", "horodatage"]
-        propres = dernier_etat(bons, cles).withColumn("jour", F.to_date("horodatage")).persist()
-        n, dmin, dmax = propres.agg(F.count("*"), F.min("jour"), F.max("jour")).first()
-        if n:
-            fusionne(spark, propres, config.table("silver", "mesures", version), cles, "jour", True,
-                     f"c.jour BETWEEN DATE'{dmin}' AND DATE'{dmax}'")
-        M_LIGNES.labels("silver").inc(n)
-        propres.unpersist()
-        mes.unpersist()
+        chemin, cles = config.table("silver", nom, version), CLES[nom]
+        if nom == "mesures":        # table volumineuse : insertion seule, et on ne lit que les jours concernés
+            propres = dernier_etat(bons, cles).withColumn("jour", F.to_date("horodatage")).persist()
+            n, dmin, dmax = propres.agg(F.count("*"), F.min("jour"), F.max("jour")).first()
+            if n:
+                fusionne(spark, propres, chemin, cles, "jour", True, f"c.jour BETWEEN DATE'{dmin}' AND DATE'{dmax}'")
+            M_LIGNES.labels("silver").inc(n)
+            propres.unpersist()
+        else:
+            fusionne(spark, dernier_etat(bons.unionByName(supprimees), cles), chemin, cles)
+        lignes.unpersist()
     return lot
 
 
@@ -155,18 +161,18 @@ def demarre_silver(spark, version, une_fois):
 # ---------------------------------------------------------------- Gold temps réel
 COLONNES_TR = ["troncon_id", "horodatage", "nom", "arrondissement", "type_route", "latitude", "longitude",
                "vitesse_kmh", "debit_vh_h", "taux_vitesse", "niveau", "gravite_incident",
-               "probabilite_congestion_30min", "congestion_prevue_30min", "modele"]
+               "probabilite_congestion_30min", "congestion_prevue_30min", "modele",
+               "bascule_prevue", "vehicules_exposes", "action_conseillee"]
 
 
 def fabrique_gold(version):
     cache = {"id": None}
 
-    def modele(spark):
+    def modele():
         """Recharge le champion quand le DAG en a promu un nouveau."""
         c = config.champion()
         if c and c["id"] != cache["id"]:
-            cache.update(id=c["id"], seuil=c["seuil"], modele=PipelineModel.load(c["chemin"] + "/modele"),
-                         profil=spark.read.format("delta").load(c["chemin"] + "/profil").persist())
+            cache.update(id=c["id"], seuil=c["seuil"], modele=PipelineModel.load(c["chemin"] + "/modele"))
             print("Modèle champion chargé :", c["id"], flush=True)
         return cache if cache["id"] else None
 
@@ -184,10 +190,10 @@ def fabrique_gold(version):
         f = features.enrichit(recent, silver("troncons"), silver("meteo"), silver("incidents"))
         w = Window.partitionBy("troncon_id").orderBy(F.desc("horodatage"))
         f = f.withColumn("r", F.row_number().over(w)).filter("r = 1").drop("r")
-        m = modele(spark)
+        m = modele()
         if m:
             from pyspark.ml.functions import vector_to_array
-            f = m["modele"].transform(features.joint_profil(f, m["profil"]))
+            f = m["modele"].transform(f)       # tout le Pipeline, calendrier et profil compris
             f = (f.withColumn("probabilite_congestion_30min", vector_to_array("probability")[1])
                   .withColumn("congestion_prevue_30min", F.col("probabilite_congestion_30min") >= m["seuil"])
                   .withColumn("modele", F.lit(m["id"])))
@@ -195,8 +201,10 @@ def fabrique_gold(version):
             f = (f.withColumn("probabilite_congestion_30min", F.lit(None).cast("double"))
                   .withColumn("congestion_prevue_30min", F.lit(None).cast("boolean"))
                   .withColumn("modele", F.lit(None).cast("string")))
-        f = (f.withColumn("taux_vitesse", F.col("taux"))
-              .withColumn("niveau", features.niveau(F.col("taux_moy5"), version)).select(*COLONNES_TR).persist())
+        # Moyenne sur 5 min pour le taux comme pour le niveau : la carte et les compteurs concordent
+        f = (f.withColumn("taux_vitesse", F.col("taux_moy5"))
+              .withColumn("niveau", features.niveau(F.col("taux_moy5"), version)))
+        f = decision.ajoute_decision(f).select(*COLONNES_TR).persist()
         (f.coalesce(1).write.format("delta").mode("append")
          .option("txnAppId", f"temps-reel-{version}").option("txnVersion", lot_id)
          .save(config.table("gold", "trafic_temps_reel", version)))
@@ -209,6 +217,7 @@ def fabrique_gold(version):
 
 
 def demarre_gold(spark, version):
+    service.prepare_temps_reel()
     lu = spark.readStream.format("delta").option("maxFilesPerTrigger", "200").option(
         "skipChangeCommits", "true").load(config.table("silver", "mesures", version))
     return ecrit(lu.writeStream.queryName("gold_temps_reel").foreachBatch(fabrique_gold(version))

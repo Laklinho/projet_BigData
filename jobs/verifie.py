@@ -33,7 +33,7 @@ def qualite():
     s = session("qualite")
     q = (s.read.format("delta").load(config.table("silver", "qualite"))
          .filter("controle_le > current_timestamp() - INTERVAL 24 HOURS")
-         .groupBy("controle", "colonne").agg(F.sum("nb_defauts").alias("defauts"), F.sum("nb_lignes").alias("lignes"))
+         .groupBy("table_silver", "controle", "colonne").agg(F.sum("nb_defauts").alias("defauts"), F.sum("nb_lignes").alias("lignes"))
          .withColumn("pct", F.round(100 * F.col("defauts") / F.greatest("lignes", F.lit(1)), 3)))
     q.show(truncate=False)
     if q.filter("pct > 5").count():

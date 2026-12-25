@@ -36,7 +36,7 @@
      "format": "table",
      "rawQuery": true,
      "editorMode": "code",
-     "rawSql": "SELECT count(*) FROM gold.trafic_temps_reel WHERE horodatage = (SELECT max(horodatage) FROM gold.trafic_temps_reel) AND niveau='congestionné'"
+     "rawSql": "SELECT count(*) FROM gold.etat_actuel WHERE niveau='congestionné'"
     }
    ],
    "fieldConfig": {
@@ -85,7 +85,7 @@
      "format": "table",
      "rawQuery": true,
      "editorMode": "code",
-     "rawSql": "SELECT sum(congestion_prevue_30min::int) FROM gold.trafic_temps_reel WHERE horodatage = (SELECT max(horodatage) FROM gold.trafic_temps_reel)"
+     "rawSql": "SELECT sum(congestion_prevue_30min::int) FROM gold.etat_actuel"
     }
    ],
    "fieldConfig": {
@@ -112,7 +112,7 @@
   },
   {
    "id": 3,
-   "title": "Vitesse moyenne",
+   "title": "Vont basculer dans 30 min",
    "type": "stat",
    "gridPos": {
     "x": 8,
@@ -134,13 +134,13 @@
      "format": "table",
      "rawQuery": true,
      "editorMode": "code",
-     "rawSql": "SELECT avg(vitesse_kmh) FROM gold.trafic_temps_reel WHERE horodatage = (SELECT max(horodatage) FROM gold.trafic_temps_reel)"
+     "rawSql": "SELECT count(*) FROM gold.etat_actuel WHERE bascule_prevue"
     }
    ],
    "fieldConfig": {
     "defaults": {
-     "unit": "velocitykmh",
-     "decimals": 1,
+     "unit": "none",
+     "decimals": 0,
      "color": {
       "mode": "fixed",
       "fixedColor": "text"
@@ -244,7 +244,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "trafic_qualite_succes",
+     "expr": "min(trafic_qualite_succes)",
      "legendFormat": ""
     }
    ],
@@ -358,7 +358,7 @@
   },
   {
    "id": 7,
-   "title": "Carte du trafic (vitesse / vitesse libre)",
+   "title": "Carte du trafic (vitesse / vitesse libre, moyenne 5 min)",
    "type": "geomap",
    "gridPos": {
     "x": 0,
@@ -380,7 +380,7 @@
      "format": "table",
      "rawQuery": true,
      "editorMode": "code",
-     "rawSql": "SELECT latitude, longitude, nom, niveau, taux_vitesse, vitesse_kmh, probabilite_congestion_30min FROM gold.trafic_temps_reel WHERE horodatage = (SELECT max(horodatage) FROM gold.trafic_temps_reel)"
+     "rawSql": "SELECT latitude, longitude, nom, niveau, taux_vitesse, vitesse_kmh, probabilite_congestion_30min FROM gold.etat_actuel"
     }
    ],
    "fieldConfig": {
@@ -458,7 +458,7 @@
   },
   {
    "id": 8,
-   "title": "Risque de congestion dans 30 min",
+   "title": "Où agir en premier (risque x véhicules attendus)",
    "type": "table",
    "gridPos": {
     "x": 12,
@@ -480,7 +480,7 @@
      "format": "table",
      "rawQuery": true,
      "editorMode": "code",
-     "rawSql": "SELECT nom AS \"Tronçon\", niveau AS \"Maintenant\", round(vitesse_kmh::numeric,0) AS \"km/h\", probabilite_congestion_30min AS \"Probabilité\", CASE WHEN congestion_prevue_30min THEN '⚠ oui' ELSE 'non' END AS \"Alerte\" FROM gold.trafic_temps_reel WHERE horodatage = (SELECT max(horodatage) FROM gold.trafic_temps_reel) ORDER BY probabilite_congestion_30min DESC NULLS LAST LIMIT 15"
+     "rawSql": "SELECT nom AS \"Tronçon\", niveau AS \"Maintenant\", probabilite_congestion_30min AS \"Probabilité\", vehicules_exposes AS \"Véhicules\", action_conseillee AS \"Action conseillée\" FROM gold.etat_actuel WHERE action_conseillee <> 'Rien à faire' ORDER BY bascule_prevue DESC, vehicules_exposes DESC LIMIT 15"
     }
    ],
    "fieldConfig": {
@@ -532,7 +532,7 @@
       "properties": [
        {
         "id": "custom.width",
-        "value": 300
+        "value": 250
        }
       ]
      },
@@ -551,24 +551,24 @@
      {
       "matcher": {
        "id": "byName",
-       "options": "km/h"
+       "options": "Véhicules"
       },
       "properties": [
        {
         "id": "custom.width",
-        "value": 65
+        "value": 90
        }
       ]
      },
      {
       "matcher": {
        "id": "byName",
-       "options": "Alerte"
+       "options": "Action conseillée"
       },
       "properties": [
        {
         "id": "custom.width",
-        "value": 75
+        "value": 230
        }
       ]
      }
@@ -580,12 +580,63 @@
    }
   },
   {
+   "id": 13,
+   "title": "Fiabilité du modèle en direct (par tranche de 10 min)",
+   "type": "timeseries",
+   "gridPos": {
+    "x": 0,
+    "y": 17,
+    "w": 24,
+    "h": 8
+   },
+   "datasource": {
+    "type": "grafana-postgresql-datasource",
+    "uid": "service"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "grafana-postgresql-datasource",
+      "uid": "service"
+     },
+     "format": "time_series",
+     "rawQuery": true,
+     "editorMode": "code",
+     "rawSql": "SELECT to_timestamp(floor(extract(epoch FROM horodatage + interval '30 min') / 600) * 600) AS time, avg((prevu = reel)::int) AS \"prédictions justes\", sum((prevu AND reel)::int)::float / nullif(sum(prevu::int), 0) AS \"alertes justes (précision)\", sum((prevu AND reel)::int)::float / nullif(sum(reel::int), 0) AS \"congestions annoncées (rappel)\" FROM gold.verdict_predictions WHERE $__timeFilter(horodatage + interval '30 min') GROUP BY 1 ORDER BY 1"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "auto",
+      "pointSize": 5,
+      "spanNulls": true
+     },
+     "min": 0,
+     "max": 1,
+     "unit": "percentunit"
+    },
+    "overrides": []
+   },
+   "options": {
+    "tooltip": {
+     "mode": "multi"
+    },
+    "legend": {
+     "placement": "bottom"
+    }
+   }
+  },
+  {
    "id": 9,
    "title": "Tronçons par niveau de trafic",
    "type": "timeseries",
    "gridPos": {
     "x": 0,
-    "y": 17,
+    "y": 25,
     "w": 12,
     "h": 8
    },
@@ -681,7 +732,7 @@
    "type": "timeseries",
    "gridPos": {
     "x": 12,
-    "y": 17,
+    "y": 25,
     "w": 12,
     "h": 8
    },
@@ -726,7 +777,7 @@
    "type": "timeseries",
    "gridPos": {
     "x": 0,
-    "y": 25,
+    "y": 33,
     "w": 12,
     "h": 8
    },
@@ -771,7 +822,7 @@
    "type": "timeseries",
    "gridPos": {
     "x": 12,
-    "y": 25,
+    "y": 33,
     "w": 12,
     "h": 8
    },

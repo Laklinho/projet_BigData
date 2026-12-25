@@ -41,7 +41,8 @@ CREATE TABLE trafic.meteo (
   meteo_id bigserial PRIMARY KEY,
   horodatage timestamptz NOT NULL,
   pluie_mm_h double precision,
-  temperature_c double precision
+  temperature_c double precision,
+  origine text
 );
 CREATE TABLE trafic.incidents (
   incident_id bigserial PRIMARY KEY,

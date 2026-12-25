@@ -27,7 +27,6 @@ def connecte():
     s.headers["Referer"] = URL
 
 
-DERNIER = "horodatage = (SELECT max(horodatage) FROM gold.trafic_temps_reel)"
 JOURS = "trim(to_char(jour_local, 'YYYY-MM-DD'))"
 # id_regroupement : bits jour=8, heure=4, arrondissement=2, type=1 (bit à 1 = dimension agrégée)
 JEUX = {
@@ -39,9 +38,33 @@ JEUX = {
                        "WHERE id_regroupement = 10",
     "classement": "SELECT * FROM gold.classement_troncons",
     "incidents_type": "SELECT * FROM gold.incidents",
-    "etat_actuel": f"SELECT * FROM gold.trafic_temps_reel WHERE {DERNIER}",
+    "etat_actuel": "SELECT * FROM gold.etat_actuel",
+    "actions": "SELECT nom, niveau, round((100 * probabilite_congestion_30min)::numeric) AS risque_pct, vehicules_exposes, "
+               "action_conseillee, rank() OVER (ORDER BY bascule_prevue DESC, vehicules_exposes DESC) AS priorite "
+               "FROM gold.etat_actuel WHERE action_conseillee <> 'Rien à faire'",
+    "familles": "SELECT * FROM gold.profils_troncons",
+    "fiabilite": "SELECT * FROM gold.suivi_predictions",
     "catalogue": "SELECT * FROM gold.catalogue_tables",
 }
+
+
+# Superset déduit les colonnes de la première ligne : un jeu encore vide (la nuit, ou avant
+# 30 min de recul) n'en aurait aucune et son graphique resterait en erreur. On les déclare.
+COLONNES_SI_VIDE = {
+    "actions": {"nom": "TEXT", "niveau": "TEXT", "risque_pct": "NUMERIC", "vehicules_exposes": "DOUBLE PRECISION",
+                "action_conseillee": "TEXT", "priorite": "BIGINT"},
+    "fiabilite": {"jour_local": "DATE", "modele": "TEXT", "nb_predictions": "BIGINT", "exactitude": "DOUBLE PRECISION",
+                  "precision": "DOUBLE PRECISION", "rappel": "DOUBLE PRECISION"},
+}
+
+
+def complete_colonnes(jeu_id, nom):
+    if nom not in COLONNES_SI_VIDE or appel("GET", f"dataset/{jeu_id}")["result"]["columns"]:
+        return
+    appel("PUT", f"dataset/{jeu_id}", json={"columns": [
+        {"column_name": c, "type": t, "is_dttm": t == "DATE", "groupby": True, "filterable": True,
+         "verbose_name": LIBELLES.get(c)} for c, t in COLONNES_SI_VIDE[nom].items()]})
+    print("Colonnes déclarées :", nom)
 
 
 def metrique(sql, nom):
@@ -53,6 +76,11 @@ def barres(axe, m):
             "orientation": "horizontal", "x_axis_sort": m["label"], "x_axis_sort_asc": True, "row_limit": 20,
             "show_legend": False, "color_scheme": "trafic", "y_axis_format": ".1f", "rich_tooltip": True,
             "show_value": True, "truncateYAxis": False}
+
+
+def tableau(colonnes, tri, lignes):
+    return {"viz_type": "table", "show_cell_bars": False, "query_mode": "raw", "all_columns": colonnes,
+            "order_by_cols": [json.dumps([tri, True])], "row_limit": lignes, "table_timestamp_format": "%d/%m/%Y %H:%M"}
 
 
 def chiffre(m, fmt, sous_titre):
@@ -69,9 +97,13 @@ GRAPHIQUES = [
      ("Congestionnés maintenant", "etat_actuel",
       chiffre(metrique("SUM(CASE WHEN niveau = 'congestionné' THEN 1 ELSE 0 END)", "Maintenant"), "d",
               "sur 60 tronçons"), 3, 22),
-     ("Congestions prévues dans 30 min", "etat_actuel",
-      chiffre(metrique("SUM(CASE WHEN congestion_prevue_30min THEN 1 ELSE 0 END)", "Prévues"), "d",
-              "selon le modèle champion"), 3, 22)],
+     ("Vont basculer dans 30 min", "etat_actuel",
+      chiffre(metrique("SUM(CASE WHEN bascule_prevue THEN 1 ELSE 0 END)", "Bascules"), "d",
+              "fluides maintenant, saturés bientôt"), 3, 22)],
+    [("Où agir en premier", "actions",
+      tableau(["priorite", "nom", "niveau", "risque_pct", "vehicules_exposes", "action_conseillee"], "priorite", 10), 8, 50),
+     ("Familles de tronçons (KMeans)", "familles",
+      barres("profil", metrique("COUNT(*)", "Tronçons")) | {"y_axis_format": "d"}, 4, 50)],
     [("Quand le réseau sature : congestion par jour et heure (%)", "cube_jour_heure",
       {"viz_type": "heatmap_v2", "x_axis": "heure_txt", "groupby": "jour",
        "metric": metrique("MAX(pct_congestion)", "Congestion"), "linear_color_scheme": "trafic_bleu",
@@ -96,23 +128,31 @@ GRAPHIQUES = [
        | {"retard_moyen_min_par_km": {"d3NumberFormat": ".2f"}}}, 8, 62),
      ("Incidents par type", "incidents_type",
       barres("type_incident", metrique("COUNT(*)", "Incidents")) | {"y_axis_format": "d"}, 4, 62)],
+    [("Le modèle avait-il raison ? (vérifié 30 min après)", "fiabilite",
+      tableau(["jour_local", "modele", "nb_predictions", "exactitude", "precision", "rappel"], "jour_local", 20)
+      | {"table_timestamp_format": "%d/%m/%Y", "column_config": {c: {"d3NumberFormat": ".0%"} for c in
+                                                                 ("exactitude", "precision", "rappel")}}, 12, 30)],
     [("Catalogue des données", "catalogue",
-      {"viz_type": "table", "show_cell_bars": False, "query_mode": "raw", "all_columns": ["nom", "description", "proprietaire",
-       "sensibilite", "conservation", "nb_lignes", "modifiee_le"], "order_by_cols": ["[\"nom\", true]"],
-       "row_limit": 50, "table_timestamp_format": "%d/%m/%Y %H:%M"}, 12, 55)],
+      tableau(["nom", "description", "proprietaire", "sensibilite", "conservation", "nb_lignes", "modifiee_le"], "nom", 50),
+      12, 55)],
 ]
 
 LIBELLES = {"rang": "Rang", "nom": "Nom", "pct_congestion": "Congestion (%)",
             "pct_congestion_pointe": "En pointe (%)", "vitesse_moyenne_kmh": "Vitesse (km/h)",
             "retard_moyen_min_par_km": "Retard (min/km)", "description": "Description",
             "proprietaire": "Propriétaire", "sensibilite": "Sensibilité", "conservation": "Conservation",
-            "nb_lignes": "Lignes", "modifiee_le": "Modifiée le"}
+            "nb_lignes": "Lignes", "modifiee_le": "Modifiée le", "priorite": "Priorité", "niveau": "Maintenant",
+            "risque_pct": "Risque (%)", "vehicules_exposes": "Véhicules exposés", "action_conseillee": "Action conseillée",
+            "jour_local": "Jour", "modele": "Modèle", "nb_predictions": "Prédictions vérifiées",
+            "exactitude": "Exactitude", "precision": "Précision", "rappel": "Rappel"}
 
 
 def principal():
     connecte()
     existants = appel("GET", "dashboard/")["result"]
     if any(d["slug"] == "trafic" for d in existants):
+        for d in appel("GET", "dataset/?q=(page_size:100)")["result"]:
+            complete_colonnes(d["id"], d["table_name"])
         print("Tableau de bord déjà présent.")
         return
     bases = {d["database_name"]: d["id"] for d in appel("GET", "database/")["result"]}
@@ -124,6 +164,7 @@ def principal():
     for nom, sql in JEUX.items():
         jeux[nom] = connus.get(nom) or appel("POST", "dataset/", json={
             "database": base, "schema": "gold", "table_name": nom, "sql": sql})["id"]
+        complete_colonnes(jeux[nom], nom)
         cols = appel("GET", f"dataset/{jeux[nom]}")["result"]["columns"]
         garde = ("id", "column_name", "type", "is_dttm", "groupby", "filterable", "expression", "description",
                  "is_active", "python_date_format", "uuid", "extra", "advanced_data_type")

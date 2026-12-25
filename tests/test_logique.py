@@ -14,7 +14,8 @@ from pyspark.sql import functions as F
 import flux
 import gold
 import simulateur
-from commun import config, features, qualite
+from commun import config, decision, features, qualite
+from commun.etapes_ml import Calendrier, ProfilHabituel
 from commun.session import session
 
 T0 = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)      # un lundi
@@ -45,20 +46,41 @@ class TestLogique(unittest.TestCase):
         bons, rejets = qualite.separe(self.s.createDataFrame(lignes, MESURES))
         self.assertEqual(bons.count(), 1)
         self.assertEqual({r["motifs"][0] for r in rejets.collect()},
-                         {"vitesse_hors_bornes", "debit_hors_bornes", "vitesse_absente", "cle_absente"})
+                         {"vitesse_hors_bornes", "debit_hors_bornes", "vitesse_absente", "troncon_inconnu"})
+
+    def test_capteur_bloque_rejete_en_v2(self):
+        """La v2 change une règle de Silver : c'est ce qui rend le rejeu Kappa nécessaire."""
+        m = self.mesures(lambda i: 0 if i == 3 else 40, n=10)
+        self.assertEqual([qualite.separe(m, "mesures", v)[1].count() for v in ("v1", "v2")], [0, 1])
+
+    def test_quarantaine_incidents(self):
+        lignes = [("T001", "panne", 2, T0, None), ("T001", "panne", 9, T0, None), ("T001", "panne", 1, T0, T0 - timedelta(hours=1))]
+        d = self.s.createDataFrame(lignes, "troncon_id string, type_incident string, gravite int, debut timestamp, fin timestamp")
+        bons, rejets = qualite.separe(d, "incidents")
+        self.assertEqual((bons.count(), sorted(r["motifs"][0] for r in rejets.collect())),
+                         (1, ["dates_incoherentes", "gravite_invalide"]))
 
     def test_great_expectations(self):
-        controle = qualite.ControleMesures()
-        self.assertTrue(controle.valide(self.mesures(lambda i: 40))[0])
-        self.assertFalse(controle.valide(self.mesures(lambda i: -5 if i % 2 else 40))[0])
+        controle = qualite.Controles()
+        self.assertTrue(controle.valide("mesures", self.mesures(lambda i: 40))[0])
+        self.assertFalse(controle.valide("mesures", self.mesures(lambda i: -5 if i % 2 else 40))[0])
+        self.assertTrue(controle.valide("troncons", self.troncons)[0])
+        self.assertTrue(controle.valide("meteo", self.meteo)[0])
 
     def test_variables_sans_futur(self):
         """Modifier le futur ne doit changer aucune variable calculée à t."""
         coupe = F.lit(T0 + timedelta(minutes=40))
         a = self.enrichit(self.mesures(lambda i: 40)).filter(F.col("horodatage") <= coupe)
         b = self.enrichit(self.mesures(lambda i: 40 if i <= 40 else 5)).filter(F.col("horodatage") <= coupe)
-        cols = ["horodatage"] + [c for c in features.NUMERIQUES if "profil" not in c]
+        cols = ["horodatage"] + features.MESUREES
         self.assertEqual(a.select(cols).orderBy("horodatage").collect(), b.select(cols).orderBy("horodatage").collect())
+
+    def test_pluie_sans_futur(self):
+        """Une averse relevée à 08:50 ne doit pas être connue à 08:05."""
+        meteo = self.s.createDataFrame([(T0, 0.0), (T0 + timedelta(minutes=50), 6.0)], "horodatage timestamp, pluie_mm_h double")
+        d = features.enrichit(self.mesures(lambda i: 40), self.troncons, meteo, self.incidents)
+        pluie = {int((r["s"] - T0.timestamp()) / 60): r["pluie_mm_h"] for r in d.collect()}
+        self.assertEqual((pluie[5], pluie[49], pluie[55]), (0.0, 0.0, 6.0))
 
     def test_cible_a_30_minutes(self):
         """Ralentissement à t=60 : la cible bascule pour les instants proches de t=30."""
@@ -73,9 +95,24 @@ class TestLogique(unittest.TestCase):
 
     def test_profil_exclut_le_jour(self):
         """Avec un seul jour d'historique, le profil ne doit pas contenir ce jour."""
-        e = self.enrichit(self.mesures(lambda i: 45 if i < 60 else 10))
-        r = features.joint_profil(e, features.profil_par_jour(e), exclut_jour=True).collect()
-        self.assertTrue(all(abs(l["profil_cible"] - l["taux_moy30"]) < 1e-9 for l in r))
+        e = Calendrier().transform(features.ajoute_cible(self.enrichit(self.mesures(lambda i: 45 if i < 60 else 10)), "v1"))
+        r = ProfilHabituel(tempfile.mkdtemp() + "/profil").fit(e).transform(e).collect()
+        self.assertTrue(r and all(abs(l["profil_cible"] - l["taux_moy30"]) < 1e-9 for l in r))
+
+    def test_calendrier(self):
+        """Lundi 14/12/2026 à 08:00 UTC, soit 08:00 à Casablanca : l'instant visé est 08:30."""
+        l = Calendrier().transform(self.mesures(lambda i: 40, n=1)).first()
+        self.assertEqual((l["weekend"], l["quart"]), (0, 34))
+
+    def test_decision(self):
+        """Un tronçon qui roule mais va saturer passe en bascule, avec une action."""
+        lignes = [("dense", True, 0.8, "boulevard", 0, 1000.0), ("congestionné", True, 0.9, "route", 3, 1000.0),
+                  ("fluide", None, None, "route", 0, 1000.0)]
+        d = self.s.createDataFrame(lignes, "niveau string, congestion_prevue_30min boolean, probabilite_congestion_30min double, "
+                                           "type_route string, gravite_incident int, debit_vh_h double")
+        r = [(l["bascule_prevue"], l["vehicules_exposes"], l["action_conseillee"]) for l in decision.ajoute_decision(d).collect()]
+        self.assertEqual(r, [(True, 400.0, "Allonger les feux verts"), (False, 450.0, "Envoyer une équipe d'intervention"),
+                             (False, 0.0, "Rien à faire")])
 
     def test_niveaux_par_version(self):
         d = self.s.createDataFrame([("autoroute", 0.55), ("boulevard", 0.47)], "type_route string, taux double")

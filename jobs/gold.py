@@ -93,7 +93,8 @@ def suivi_predictions(spark, version):
 
 
 def publie(spark, version):
-    for nom in ("faits_horaires", "cube_trafic", "classement_troncons", "incidents", "suivi_predictions"):
+    for nom in ("faits_horaires", "cube_trafic", "classement_troncons", "incidents", "suivi_predictions",
+                "profils_troncons"):
         service.publie(spark.read.format("delta").load(config.table("gold", nom, version)), nom)
         print("Publié :", nom)
 

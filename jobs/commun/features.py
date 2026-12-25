@@ -1,13 +1,15 @@
-"""Variables du modèle. Le même code sert à l'entraînement (batch) et à la
-prédiction en direct (flux) : c'est ce qui évite les écarts entre les deux."""
+"""Variables calculées avec des jointures et des fenêtres glissantes. Le même code sert à
+l'entraînement (batch) et à la prédiction en direct (flux), pour éviter tout écart.
+Le calendrier et le profil habituel sont des étapes du Pipeline ML : voir etapes_ml.py."""
 from pyspark.sql import Window
 from pyspark.sql import functions as F
 
-from .config import FUSEAU, HORIZON_MIN, LOGIQUES
+from .config import HORIZON_MIN, LOGIQUES
 
-NUMERIQUES = ["taux", "taux_moy5", "taux_moy15", "taux_moy30", "tendance", "saturation_moy5",
-              "occupation_moy5", "heure_sin", "heure_cos", "weekend", "pluie_mm_h",
-              "gravite_incident", "voies", "profil_cible", "ecart_profil"]
+# Colonnes produites ici, puis colonnes ajoutées par les étapes du Pipeline
+MESUREES = ["taux", "taux_moy5", "taux_moy15", "taux_moy30", "tendance", "saturation_moy5",
+            "occupation_moy5", "pluie_mm_h", "gravite_incident", "voies"]
+NUMERIQUES = MESUREES + ["heure_sin", "heure_cos", "weekend", "profil_cible", "ecart_profil"]
 
 
 def seuils(version):
@@ -21,13 +23,6 @@ def seuils(version):
 def niveau(taux, version):
     congestion, dense = seuils(version)
     return F.when(taux < congestion, "congestionné").when(taux < dense, "dense").otherwise("fluide")
-
-
-def _creneau(ts):
-    """(week-end, quart d'heure de la journée) en heure locale."""
-    loc = F.from_utc_timestamp(ts, FUSEAU)
-    return (F.dayofweek(loc).isin(1, 7).cast("int"),
-            (F.hour(loc) * 4 + F.floor(F.minute(loc) / 15)).cast("int"), loc)
 
 
 def enrichit(mesures, troncons, meteo, incidents):
@@ -49,11 +44,12 @@ def enrichit(mesures, troncons, meteo, incidents):
           .withColumn("saturation_moy5", moy("debit_vh_h", 5) / F.col("capacite_vh_h"))
           .withColumn("occupation_moy5", moy("occupation_pct", 5)))
 
-    # Météo : relevé moyen de l'heure
-    pluie = (meteo.groupBy(F.date_trunc("hour", "horodatage").alias("h"))
-             .agg(F.avg("pluie_mm_h").alias("pluie_mm_h")))
-    m = (m.withColumn("h", F.date_trunc("hour", "horodatage"))
-          .join(F.broadcast(pluie), "h", "left").drop("h").fillna(0.0, ["pluie_mm_h"]))
+    # Météo : dernier relevé des 10 minutes précédentes, jamais un relevé futur
+    dix = 600
+    pluie = (meteo.withColumn("creneau", F.ceil(F.col("horodatage").cast("long") / dix))
+             .groupBy("creneau").agg(F.max_by("pluie_mm_h", "horodatage").alias("pluie_mm_h")))
+    m = (m.withColumn("creneau", F.floor(F.col("s") / dix))
+          .join(F.broadcast(pluie), "creneau", "left").drop("creneau").fillna(0.0, ["pluie_mm_h"]))
 
     # Incidents déclarés et non clos à l'instant de la mesure. La date de fin
     # n'est utilisée que pour les instants où elle est déjà passée.
@@ -64,11 +60,7 @@ def enrichit(mesures, troncons, meteo, incidents):
            .groupBy("troncon_id", "horodatage").agg(F.max("gravite").alias("gravite_incident")))
     m = m.join(act, ["troncon_id", "horodatage"], "left").fillna(0, ["gravite_incident"])
 
-    # Calendrier à l'instant visé (t + 30 min)
-    we, q, loc = _creneau(F.col("horodatage") + F.expr(f"INTERVAL {HORIZON_MIN} MINUTES"))
-    angle = 2 * 3.141592653589793 * (F.hour(loc) + F.minute(loc) / 60.0) / 24
-    return (m.withColumn("weekend", we).withColumn("quart", q)
-             .withColumn("heure_sin", F.sin(angle)).withColumn("heure_cos", F.cos(angle)))
+    return m
 
 
 def ajoute_cible(df, version):
@@ -76,29 +68,3 @@ def ajoute_cible(df, version):
     w = Window.partitionBy("troncon_id").orderBy("s").rangeBetween(60 * (HORIZON_MIN - 2), 60 * (HORIZON_MIN + 2))
     return (df.withColumn("taux_futur", F.avg("taux").over(w)).filter("taux_futur IS NOT NULL")
               .withColumn("label", (F.col("taux_futur") < seuils(version)[0]).cast("double")))
-
-
-def profil_par_jour(mesures_enrichies):
-    """Sommes par tronçon, créneau et jour, pour construire le profil habituel."""
-    we, q, loc = _creneau(F.col("horodatage"))
-    return (mesures_enrichies.select("troncon_id", "taux", we.alias("weekend"), q.alias("quart"),
-                                     F.to_date(loc).alias("jour_local"))
-            .groupBy("troncon_id", "weekend", "quart", "jour_local")
-            .agg(F.sum("taux").alias("somme"), F.count("*").alias("n")))
-
-
-def joint_profil(df, par_jour, exclut_jour=False):
-    """Ajoute le taux habituel au créneau visé. À l'entraînement, le jour de la
-    ligne est exclu du profil pour ne pas y faire fuiter la cible."""
-    cle = ["troncon_id", "weekend", "quart"]
-    total = par_jour.groupBy(*cle).agg(F.sum("somme").alias("st"), F.sum("n").alias("nt"))
-    d = df.join(F.broadcast(total), cle, "left")
-    if exclut_jour:
-        loc = F.from_utc_timestamp(F.col("horodatage") + F.expr(f"INTERVAL {HORIZON_MIN} MINUTES"), FUSEAU)
-        d = (d.withColumn("jour_local", F.to_date(loc))
-              .join(par_jour, cle + ["jour_local"], "left").fillna(0, ["somme", "n"])
-              .withColumn("st", F.col("st") - F.col("somme")).withColumn("nt", F.col("nt") - F.col("n"))
-              .drop("somme", "n", "jour_local"))
-    return (d.withColumn("profil_cible", F.coalesce(F.when(F.col("nt") > 0, F.col("st") / F.col("nt")),
-                                                    F.col("taux_moy30")))
-             .withColumn("ecart_profil", F.col("taux_moy5") - F.col("profil_cible")).drop("st", "nt"))

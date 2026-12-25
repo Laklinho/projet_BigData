@@ -32,10 +32,11 @@ with DAG(
     fraicheur = tache("verifier_fraicheur_silver", "verifie.py fraicheur", retries=15)
     qualite = tache("verifier_qualite_silver", "verifie.py qualite")
     gold = tache("construire_cube_gold", "gold.py construit")
+    profils = tache("regrouper_troncons_kmeans", "profils_troncons.py")
     modele = tache("entrainer_et_promouvoir_modele", "modele.py")
     service = tache("publier_couche_service", "gold.py publie")
     maintenance = tache("maintenance_lakehouse", "maintenance.py")
     catalogue = tache("mettre_a_jour_catalogue", "catalogue.py")
 
-    ingestion >> fraicheur >> qualite >> gold >> [modele, service]
+    ingestion >> fraicheur >> qualite >> gold >> profils >> [modele, service]
     [modele, service] >> maintenance >> catalogue

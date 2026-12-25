@@ -1,8 +1,9 @@
 """Prédiction de la congestion à 30 minutes avec Spark MLlib, suivie dans MLflow.
 
-Découpage temporel : 60 % entraînement, 20 % validation (choix du seuil et du
-modèle), 20 % test. Le meilleur modèle n'est promu que s'il fait mieux que la
-persistance (« dans 30 min, ce sera comme maintenant ») et que le champion.
+  1. préparer les données et les découper dans le temps (60 % / 20 % / 20 %)
+  2. entraîner chaque candidat : un Pipeline complet, avec une petite grille de réglages
+  3. garder le meilleur sur la validation, puis le mesurer une fois sur le test
+  4. le promouvoir seulement s'il bat les deux références simples et le champion actuel
 """
 import os
 import shutil
@@ -14,43 +15,47 @@ from mlflow.tracking import MlflowClient
 from pyspark.ml import Pipeline, PipelineModel
 from pyspark.ml.classification import GBTClassifier, LogisticRegression
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
-from pyspark.ml.feature import OneHotEncoder, StandardScaler, StringIndexer, VectorAssembler
+from pyspark.ml.feature import OneHotEncoder, SQLTransformer, StandardScaler, StringIndexer, VectorAssembler
 from pyspark.ml.functions import vector_to_array
+from pyspark.ml.tuning import ParamGridBuilder
 from pyspark.sql import functions as F
 
 from commun import config, features
+from commun.etapes_ml import Calendrier, ProfilHabituel
 from commun.session import session
 
 NOM_MODELE = "congestion_30min"
 PAS_MIN = 5          # une ligne d'apprentissage toutes les 5 minutes par tronçon
-COLS = ["troncon_id", "horodatage", "type_route", "label"] + features.NUMERIQUES
+COLONNES = ["troncon_id", "horodatage", "type_route", "label", "taux_futur"] + features.MESUREES
 
 
+# ---------------------------------------------------------------- 1. Données
 def prepare(spark, version):
-    def silver(n):
-        return spark.read.format("delta").load(config.table("silver", n, version))
-    tout = features.enrichit(silver("mesures"), silver("troncons"), silver("meteo"), silver("incidents"))
-    bornes = silver("mesures").agg(F.min("horodatage"), F.max("horodatage")).first()
-    duree = bornes[1] - bornes[0]
+    def silver(nom):
+        return spark.read.format("delta").load(config.table("silver", nom, version))
+    debut, fin = silver("mesures").agg(F.min("horodatage"), F.max("horodatage")).first()
+    duree = fin - debut
     if duree < timedelta(days=3):
         raise SystemExit("Moins de 3 jours d'historique : entraînement impossible.")
-    t1, t2 = bornes[0] + duree * 0.6, bornes[0] + duree * 0.8
-    # Trou de 35 min avant chaque frontière : la cible regarde 32 min en avant
-    trou = timedelta(minutes=35)
-    par_jour = features.profil_par_jour(tout.filter(F.col("horodatage") < F.lit(t1))).persist()
-    lignes = (features.ajoute_cible(tout, version)
-              .filter(F.minute("horodatage") % PAS_MIN == 0).persist())
-    app = features.joint_profil(lignes.filter(F.col("horodatage") < F.lit(t1 - trou)), par_jour, True)
-    val = features.joint_profil(lignes.filter(F.col("horodatage").between(F.lit(t1), F.lit(t2 - trou))), par_jour)
-    tst = features.joint_profil(lignes.filter(F.col("horodatage") >= F.lit(t2)), par_jour)
-    jeux = [d.select(*COLS).persist() for d in (app, val, tst)]
-    profil = (par_jour.groupBy("troncon_id", "weekend", "quart")
-              .agg(F.sum("somme").alias("somme"), F.sum("n").alias("n")))
-    return jeux, profil, (t1, t2), lignes
+    tout = features.enrichit(silver("mesures"), silver("troncons"), silver("meteo"), silver("incidents"))
+    lignes = (features.ajoute_cible(tout, version).filter(F.minute("horodatage") % PAS_MIN == 0)
+              .select(*COLONNES).persist())
+    # Découpage temporel : mélanger passé et futur donnerait un score trop beau.
+    # Trou de 35 min avant chaque frontière, car la cible regarde 32 min en avant.
+    t1, t2, trou = debut + duree * 0.6, debut + duree * 0.8, timedelta(minutes=35)
+    quand = F.col("horodatage")
+    entrainement = lignes.filter(quand < F.lit(t1 - trou))
+    validation = lignes.filter((quand >= F.lit(t1)) & (quand < F.lit(t2 - trou)))
+    test = lignes.filter(quand >= F.lit(t2))
+    return entrainement, validation, test
 
 
-def pipeline(classifieur):
+# ---------------------------------------------------------------- 2. Pipeline
+def pipeline(classifieur, chemin_profil):
     return Pipeline(stages=[
+        Calendrier(),                                                            # Transformer maison
+        ProfilHabituel(chemin_profil),                                           # Estimator maison
+        SQLTransformer(statement="SELECT *, taux_moy5 - profil_cible AS ecart_profil FROM __THIS__"),
         StringIndexer(inputCol="type_route", outputCol="type_idx", handleInvalid="keep"),
         OneHotEncoder(inputCol="type_idx", outputCol="type_vec"),
         VectorAssembler(inputCols=features.NUMERIQUES + ["type_vec"], outputCol="brutes"),
@@ -58,113 +63,123 @@ def pipeline(classifieur):
         classifieur])
 
 
-def mesures(vp, fp, fn, vn):
-    p, r = vp / max(vp + fp, 1), vp / max(vp + fn, 1)
-    return {"precision": p, "rappel": r, "f1": 2 * p * r / max(p + r, 1e-9),
-            "exactitude": (vp + vn) / max(vp + fp + fn + vn, 1)}
+def candidats():
+    """Nom -> (algorithme, grille de réglages). CrossValidator mélangerait les dates :
+    on garde sa grille, mais on évalue nous-mêmes sur la période de validation."""
+    lr = LogisticRegression(maxIter=50)
+    gbt = GBTClassifier(maxIter=40, stepSize=0.15, subsamplingRate=0.8, seed=42)
+    return {"regression_logistique": (lr, ParamGridBuilder().addGrid(lr.regParam, [0.001, 0.01]).build()),
+            "gradient_boosting": (gbt, ParamGridBuilder().addGrid(gbt.maxDepth, [3, 5]).build())}
 
 
-def confusion(df, prevu):
-    c = {(bool(l["p"]), l["label"] == 1.0): l["count"]
-         for l in df.groupBy(prevu.alias("p"), "label").count().collect()}
-    return mesures(c.get((True, True), 0), c.get((True, False), 0), c.get((False, True), 0), c.get((False, False), 0))
+# ---------------------------------------------------------------- 3. Évaluation
+def scores(df, prevu):
+    """Précision, rappel et F1, calculés par Spark à partir de la matrice de confusion."""
+    reel = F.col("label") == 1
+    vp, fp, fn = df.select(*[F.sum(c.cast("int")) for c in (reel & prevu, ~reel & prevu, reel & ~prevu)]).first()
+    p, r = (vp or 0) / max((vp or 0) + (fp or 0), 1), (vp or 0) / max((vp or 0) + (fn or 0), 1)
+    return {"precision": p, "rappel": r, "f1": 2 * p * r / max(p + r, 1e-9)}
 
 
-def proba(df):
-    return df.withColumn("proba", vector_to_array("probability")[1])
+def predit(modele, df):
+    return modele.transform(df).withColumn("proba", vector_to_array("probability")[1])
 
 
 def meilleur_seuil(pred):
-    """Seuil de probabilité qui maximise le F1 sur la validation."""
-    h = {int(l["b"]): (l["pos"], l["n"]) for l in pred.groupBy(F.floor(F.col("proba") * 50).alias("b"))
-         .agg(F.sum("label").alias("pos"), F.count("*").alias("n")).collect()}
-    total = sum(p for p, _ in h.values())
-    essais = []
-    for b in range(1, 50):
-        vp = sum(p for k, (p, _) in h.items() if k >= b)
-        n = sum(n for k, (_, n) in h.items() if k >= b)
-        essais.append((mesures(vp, n - vp, total - vp, 0)["f1"], b / 50))
-    return max(essais)[1]
+    """Seuil de probabilité qui donne le meilleur F1 (sur la validation, jamais sur le test)."""
+    pred = pred.select("label", "proba").persist()
+    essais = {s / 100: scores(pred, F.col("proba") >= s / 100)["f1"] for s in range(10, 75, 5)}
+    pred.unpersist()
+    return max(essais, key=essais.get)
 
 
-def evalue(modele, df, seuil):
-    p = proba(modele.transform(df)).persist()
-    m = confusion(p, F.col("proba") >= seuil)
-    for nom, met in (("auc_pr", "areaUnderPR"), ("auc_roc", "areaUnderROC")):
-        m[nom] = BinaryClassificationEvaluator(rawPredictionCol="rawPrediction", metricName=met).evaluate(p)
+def evalue(modele, df, seuil, seuil_congestion):
+    p = predit(modele, df).persist()
+    m = scores(p, F.col("proba") >= seuil)
+    m["auc_pr"] = BinaryClassificationEvaluator(metricName="areaUnderPR").evaluate(p)
+    # Les cas vraiment utiles : ça roule maintenant, est-ce que ça va saturer ?
+    fluides = p.filter(F.col("taux_moy5") >= seuil_congestion)
+    m |= {f"bascule_{k}": v for k, v in scores(fluides, F.col("proba") >= seuil).items()}
     p.unpersist()
     return m
 
 
+def references(modele, df, seuil_congestion):
+    """Deux règles sans apprentissage, que le modèle doit battre pour être utile."""
+    p = modele.transform(df).persist()
+    r = {"persistance": scores(p, F.col("taux_moy5") < seuil_congestion),       # « comme maintenant »
+         "profil_habituel": scores(p, F.col("profil_cible") < seuil_congestion)}  # « comme d'habitude »
+    p.unpersist()
+    return r
+
+
+# ---------------------------------------------------------------- 4. Promotion
+def promeut(spark, modele, infos):
+    # MLflow tente d'abord une écriture directe, impossible via HTTP, puis passe
+    # par un dossier temporaire : on masque la trace Java de ce premier essai.
+    spark.sparkContext.setLogLevel("OFF")
+    info = mlflow.spark.log_model(modele, "modele", registered_model_name=NOM_MODELE,
+                                  pip_requirements=["pyspark==3.5.7"], dfs_tmpdir="/tmp/mlflow")
+    spark.sparkContext.setLogLevel("ERROR")
+    MlflowClient().set_registered_model_alias(NOM_MODELE, "champion", info.registered_model_version)
+    modele.write().overwrite().save(infos["chemin"] + "/modele")
+    config.ecrit_champion(infos)        # le flux le voit et recharge le modèle
+    dossier = f"{config.LAKE}/modeles"
+    for vieux in sorted(d for d in os.listdir(dossier) if os.path.isdir(f"{dossier}/{d}"))[:-3]:
+        shutil.rmtree(f"{dossier}/{vieux}")
+
+
+def arrondi(m):
+    return {k: round(v, 3) for k, v in m.items()}
+
+
 def principal():
-    spark = session("entrainement")
-    version = config.version_active()
-    (app, val, tst), profil, (t1, t2), lignes = prepare(spark, version)
-    seuil_label = features.seuils(version)[0]
-    mlflow.set_experiment("congestion_trafic_casablanca")
-    candidats = {
-        "regression_logistique": LogisticRegression(maxIter=50, regParam=0.001),
-        "gradient_boosting": GBTClassifier(maxIter=40, maxDepth=5, stepSize=0.15, subsamplingRate=0.8, seed=42),
-    }
+    spark, version = session("entrainement"), config.version_active()
+    entrainement, validation, test = prepare(spark, version)
+    seuil_congestion = features.seuils(version)[0]
     ident = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    with mlflow.start_run(run_name=f"entrainement_{ident}") as parent:
-        n = {k: d.count() for k, d in (("train", app), ("validation", val), ("test", tst))}
-        mlflow.log_params({"version_logique": version, "horizon_min": config.HORIZON_MIN, "debut_validation": t1,
-                           "debut_test": t2, **{f"lignes_{k}": v for k, v in n.items()}})
-        mlflow.log_metric("taux_congestion_test", tst.agg(F.avg("label")).first()[0])
-        base = confusion(tst, F.col("taux_moy5") < seuil_label)
-        mlflow.log_metrics({f"persistance_{k}": v for k, v in base.items()})
-        print("Persistance :", {k: round(v, 3) for k, v in base.items()}, n, flush=True)
+    chemin = f"{config.LAKE}/modeles/{ident}"
+    mlflow.set_experiment("congestion_trafic_casablanca")
+    with mlflow.start_run(run_name=f"entrainement_{ident}") as run:
+        mlflow.log_params({"version_logique": version, "horizon_min": config.HORIZON_MIN,
+                           "lignes_entrainement": entrainement.count(), "lignes_test": test.count()})
+        meilleur = None
+        for nom, (algo, grille) in candidats().items():
+            for i, reglage in enumerate(grille):
+                texte = {p.name: v for p, v in reglage.items()}
+                with mlflow.start_run(run_name=f"{nom}_{i}", nested=True):
+                    modele = pipeline(algo, f"{chemin}/profil_{nom}_{i}").fit(entrainement, reglage)
+                    seuil = meilleur_seuil(predit(modele, validation))
+                    val = evalue(modele, validation, seuil, seuil_congestion)
+                    mlflow.log_params({**texte, "algorithme": nom, "seuil_decision": seuil})
+                    mlflow.log_metrics({f"val_{k}": v for k, v in val.items()})
+                print(nom, texte, "seuil", seuil, arrondi(val), flush=True)
+                if meilleur is None or val["f1"] > meilleur["f1"]:
+                    meilleur = {"nom": nom, "modele": modele, "seuil": seuil, "f1": val["f1"]}
 
-        essais = []
-        for nom, clf in candidats.items():
-            with mlflow.start_run(run_name=nom, nested=True):
-                mlflow.log_params({p.name: v for p, v in clf.extractParamMap().items() if p.name in
-                                   ("maxIter", "regParam", "maxDepth", "stepSize", "subsamplingRate")})
-                m = pipeline(clf).fit(app)
-                seuil = meilleur_seuil(proba(m.transform(val)))
-                v, t = evalue(m, val, seuil), evalue(m, tst, seuil)
-                mlflow.log_param("seuil_decision", seuil)
-                mlflow.log_metrics({**{f"val_{k}": x for k, x in v.items()}, **{f"test_{k}": x for k, x in t.items()}})
-                print(nom, "seuil", seuil, {k: round(x, 3) for k, x in t.items()}, flush=True)
-                if nom == "gradient_boosting":
-                    imp = m.stages[-1].featureImportances.toArray()
-                    mlflow.log_dict(dict(sorted(zip(features.NUMERIQUES, map(float, imp)), key=lambda x: -x[1])),
-                                    "importance_variables.json")
-                essais.append((v["f1"], nom, m, seuil, t))
-        _, nom, modele, seuil, test = max(essais, key=lambda e: e[0])
-        mlflow.log_param("meilleur_modele", nom)
-        mlflow.log_metrics({f"test_{k}": x for k, x in test.items()})
-
-        reference, actuel = base["f1"], config.champion()
+        nom, modele, seuil = meilleur["nom"], meilleur["modele"], meilleur["seuil"]
+        resultat = evalue(modele, test, seuil, seuil_congestion)
+        a_battre = {k: v["f1"] for k, v in references(modele, test, seuil_congestion).items()}
+        actuel = config.champion()
         if actuel and actuel["version_logique"] == version:
-            # Même jeu de test pour le champion, avec son propre profil habituel
-            pj = spark.read.format("delta").load(actuel["chemin"] + "/profil")
-            tst_c = features.joint_profil(lignes.filter(F.col("horodatage") >= F.lit(t2)), pj)
-            f_c = evalue(PipelineModel.load(actuel["chemin"] + "/modele"), tst_c, actuel["seuil"])["f1"]
-            mlflow.log_metric("champion_actuel_f1", f_c)
-            print("Champion actuel F1 :", round(f_c, 3))
-            reference = max(reference, f_c)
-        promu = test["f1"] > reference
+            champion = PipelineModel.load(actuel["chemin"] + "/modele")
+            a_battre["champion_actuel"] = evalue(champion, test, actuel["seuil"], seuil_congestion)["f1"]
+        promu = resultat["f1"] > max(a_battre.values())
+
+        mlflow.log_param("meilleur_modele", nom)
+        mlflow.log_metrics({**{f"test_{k}": v for k, v in resultat.items()},
+                            **{f"reference_{k}_f1": v for k, v in a_battre.items()}})
+        if nom == "gradient_boosting":
+            poids = zip(features.NUMERIQUES, map(float, modele.stages[-1].featureImportances.toArray()))
+            mlflow.log_dict(dict(sorted(poids, key=lambda x: -x[1])), "importance_variables.json")
         mlflow.set_tag("promu", promu)
+        print("Test", nom, arrondi(resultat), "| F1 à battre :", arrondi(a_battre), "->",
+              "promu" if promu else "non promu", flush=True)
         if promu:
-            # MLflow tente d'abord une écriture directe, impossible via HTTP, puis passe
-            # par un dossier temporaire : on masque la trace Java de ce premier essai.
-            spark.sparkContext.setLogLevel("OFF")
-            info = mlflow.spark.log_model(modele, "modele", registered_model_name=NOM_MODELE,
-                                          pip_requirements=["pyspark==3.5.7"], dfs_tmpdir="/tmp/mlflow")
-            spark.sparkContext.setLogLevel("ERROR")
-            MlflowClient().set_registered_model_alias(NOM_MODELE, "champion", info.registered_model_version)
-            chemin = f"{config.LAKE}/modeles/{ident}"
-            modele.write().overwrite().save(chemin + "/modele")
-            profil.coalesce(1).write.format("delta").mode("overwrite").save(chemin + "/profil")
-            config.ecrit_champion({"id": f"{nom}_{ident}", "chemin": chemin, "seuil": seuil, "algorithme": nom,
-                                   "version_logique": version, "run_mlflow": parent.info.run_id, "test": test})
-            # Garde les trois derniers modèles
-            dossier = f"{config.LAKE}/modeles"
-            for vieux in sorted(d for d in os.listdir(dossier) if os.path.isdir(f"{dossier}/{d}"))[:-3]:
-                shutil.rmtree(f"{dossier}/{vieux}")
-        print(f"{nom} : F1 test {test['f1']:.3f} contre {reference:.3f} ->", "promu" if promu else "non promu")
+            promeut(spark, modele, {"id": f"{nom}_{ident}", "chemin": chemin, "seuil": seuil, "algorithme": nom,
+                                    "version_logique": version, "run_mlflow": run.info.run_id, "test": resultat})
+        else:
+            shutil.rmtree(chemin, ignore_errors=True)
 
 
 if __name__ == "__main__":

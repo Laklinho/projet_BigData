@@ -1,9 +1,9 @@
 """Simulateur du trafic routier de Casablanca.
 
 Joue le rôle de l'application métier : il écrit dans PostgreSQL, et Debezium
-capture ensuite les changements. Les noms des axes sont réels ; les mesures,
-les coordonnées approchées, la météo, les incidents et les déclarants sont
-simulés.
+capture ensuite les changements. Les noms des axes sont réels, et la pluie et la
+température viennent d'Open-Meteo quand Internet est disponible. Les mesures, les
+coordonnées approchées, les incidents et les déclarants sont simulés.
 
   python simulateur.py historique   # remplit l'historique (une seule fois)
   python simulateur.py live         # ajoute une mesure par tronçon et par pas
@@ -19,12 +19,14 @@ from zoneinfo import ZoneInfo, reset_tzpath
 import numpy as np
 import pandas as pd
 import psycopg2
+import requests
 
 # Le Maroc est repassé à UTC+0 en septembre 2026 : on utilise le paquet tzdata,
 # à jour, plutôt que les fuseaux du système de l'image, plus anciens.
 reset_tzpath(to=[])
 FUSEAU = ZoneInfo("Africa/Casablanca")
 GRAINE = 42
+CONSERVATION_JOURS = 90      # durée de garde du nom et du téléphone des déclarants
 
 # nom, arrondissement, type, voies, vitesse libre, latitude, longitude
 AXES = [
@@ -121,11 +123,14 @@ def calcule_mesures(tr, temps, pluie, reduction, ar, rng):
 
 
 def salit(df, rng):
-    """Ajoute des défauts réalistes : valeurs nulles, aberrantes et doublons."""
+    """Ajoute des défauts réalistes : valeurs nulles, aberrantes, capteurs bloqués et doublons."""
     u = rng.random(len(df))
     df.loc[u < 0.002, "vitesse_kmh"] = np.nan
     df.loc[(u >= 0.002) & (u < 0.004), "vitesse_kmh"] = -1.0
     df.loc[(u >= 0.004) & (u < 0.005), "debit_vh_h"] = 99999.0
+    # Capteur bloqué : vitesse nulle alors que des véhicules passent.
+    # La logique v1 ne le voit pas, la v2 le rejette (voir commun/config.py).
+    df.loc[(u >= 0.008) & (u < 0.012), "vitesse_kmh"] = 0.0
     return pd.concat([df, df[(u >= 0.005) & (u < 0.008)]], ignore_index=True)
 
 
@@ -144,6 +149,31 @@ def copie(cur, df, table):
     df.to_csv(tampon, index=False, header=False, na_rep="\\N")
     tampon.seek(0)
     cur.copy_expert(f"COPY trafic.{table} ({','.join(df.columns)}) FROM STDIN WITH (FORMAT csv, NULL '\\N')", tampon)
+
+
+def meteo_reelle(jours):
+    """Pluie et température heure par heure à Casablanca (Open-Meteo, sans clé).
+    Retourne None si le service est injoignable : on simule alors la météo."""
+    if os.environ.get("METEO_REELLE", "oui") != "oui" or jours > 90:
+        return None
+    try:
+        r = requests.get("https://api.open-meteo.com/v1/forecast", timeout=15, params={
+            "latitude": 33.57, "longitude": -7.59, "hourly": "precipitation,temperature_2m",
+            "past_days": jours + 1, "forecast_days": 2})
+        r.raise_for_status()
+        h = r.json()["hourly"]
+        df = pd.DataFrame({"pluie": h["precipitation"], "temperature": h["temperature_2m"]},
+                          index=pd.to_datetime(h["time"], utc=True), dtype=float)
+        return df.assign(pluie=df.pluie.fillna(0), temperature=df.temperature.ffill().bfill())
+    except (requests.RequestException, KeyError, ValueError) as e:
+        print("Météo réelle indisponible, météo simulée :", type(e).__name__, flush=True)
+        return None
+
+
+def meteo_a(reelle, temps):
+    """Météo réelle à chaque instant. Le cumul publié à 9 h couvre 8 h - 9 h : on lit l'heure suivante."""
+    m = reelle.reindex(temps.ceil("h"), method="nearest")
+    return m.pluie.to_numpy(), m.temperature.to_numpy()
 
 
 def declarant():
@@ -182,15 +212,19 @@ def historique(cnx, jours):
         temps = pd.date_range(fin - timedelta(days=jours), fin, freq="1min", inclusive="left")
         n_t, n_s = len(temps), len(tr)
 
-        # Météo : averses de quelques heures
-        pluie = np.zeros(n_t)
-        for _ in range(max(2, jours // 2)):
-            d, l = rng.integers(0, n_t), rng.integers(60, 300)
-            pluie[d:d + l] = rng.uniform(0.5, 6)
-        heure = np.asarray(temps.hour)
-        temp = 16 + 5 * np.sin((heure - 9) / 24 * 2 * np.pi)
-        met = pd.DataFrame({"horodatage": temps.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "pluie_mm_h": pluie.round(2), "temperature_c": temp.round(1)})
+        # Météo réelle si possible, sinon averses simulées de quelques heures
+        reelle = meteo_reelle(jours)
+        if reelle is not None:
+            pluie, temp = meteo_a(reelle, temps)
+        else:
+            pluie = np.zeros(n_t)
+            for _ in range(max(2, jours // 2)):
+                d, l = rng.integers(0, n_t), rng.integers(60, 300)
+                pluie[d:d + l] = rng.uniform(0.5, 6)
+            temp = 16 + 5 * np.sin((np.asarray(temps.hour) - 9) / 24 * 2 * np.pi)
+        origine = "simulée" if reelle is None else "open-meteo"
+        met = pd.DataFrame({"horodatage": temps.strftime("%Y-%m-%dT%H:%M:%SZ"), "pluie_mm_h": pluie.round(2),
+                            "temperature_c": temp.round(1), "origine": origine})
         copie(cur, met.iloc[::10], "meteo")
 
         # Incidents : environ 12 par jour sur tout le réseau
@@ -205,10 +239,15 @@ def historique(cnx, jours):
 
         ar = bruit_ar(rng, n_t, n_s, 0.985, 0.022)
         debit, vitesse, occupation = calcule_mesures(tr, temps, pluie, reduction, ar, rng)
-        df = salit(tableau_mesures(tr, temps, debit, vitesse, occupation), rng)
-        copie(cur, df, "mesures")
+        # Un jour à la fois : la mémoire reste stable même avec 90 jours d'historique
+        total = 0
+        for d in range(0, n_t, 1440):
+            j = slice(d, d + 1440)
+            df = salit(tableau_mesures(tr, temps[j], debit[j], vitesse[j], occupation[j]), rng)
+            copie(cur, df, "mesures")
+            total += len(df)
         cnx.commit()
-        print(f"Historique écrit : {len(df)} mesures, {n_s} tronçons, {jours} jours.")
+        print(f"Historique écrit : {total} mesures, {n_s} tronçons, {jours} jours, météo {origine}.")
 
 
 def live(cnx, pas):
@@ -216,16 +255,26 @@ def live(cnx, pas):
     rng = np.random.default_rng()
     tr = troncons()
     ar = rng.normal(0, 0.12, len(tr))
-    pluie, fin_pluie = 0.0, 0.0
+    pluie, temperature, origine, fin_pluie = 0.0, 16.0, "simulée", 0.0
     print(f"Simulation en direct, un relevé toutes les {pas} s.", flush=True)
     while True:
         maintenant = datetime.now(timezone.utc).replace(microsecond=0)
+        if time.time() > fin_pluie:                 # météo relue toutes les heures
+            reelle = meteo_reelle(1)
+            if reelle is not None:
+                p, t = meteo_a(reelle, pd.DatetimeIndex([maintenant]))
+                pluie, temperature, origine = float(p[0]), float(t[0]), "open-meteo"
+            else:
+                pluie, origine = float(rng.choice([0, 0, 0, 0, 2.0, 5.0])), "simulée"
+                temperature = float(16 + 5 * np.sin((maintenant.hour - 9) / 24 * 2 * np.pi))
+            fin_pluie = time.time() + 3600
         with cnx.cursor() as cur:
-            if time.time() > fin_pluie:
-                pluie = float(rng.choice([0, 0, 0, 0, 2.0, 5.0]))
-                fin_pluie = time.time() + 3600
-            cur.execute("INSERT INTO trafic.meteo (horodatage,pluie_mm_h,temperature_c) VALUES (%s,%s,%s)",
-                        (maintenant, pluie, float(16 + 5 * np.sin((maintenant.hour - 9) / 24 * 2 * np.pi))))
+            cur.execute("INSERT INTO trafic.meteo (horodatage,pluie_mm_h,temperature_c,origine) VALUES (%s,%s,%s,%s)",
+                        (maintenant, pluie, temperature, origine))
+            # RGPD : la base source oublie aussi le déclarant. Debezium propage l'effacement.
+            cur.execute("""UPDATE trafic.incidents SET declarant_nom = NULL, declarant_telephone = NULL
+                           WHERE declarant_telephone IS NOT NULL AND debut < %s""",
+                        (maintenant - timedelta(days=CONSERVATION_JOURS),))
             # Clôture des incidents terminés (UPDATE capturé par le CDC), puis nouveaux incidents
             cur.execute("""UPDATE trafic.incidents SET fin=%s
                            WHERE fin IS NULL AND debut < %s - (interval '15 min' * (1 + incident_id %% 4))""",
